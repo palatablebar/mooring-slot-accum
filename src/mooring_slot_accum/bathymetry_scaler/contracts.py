@@ -31,7 +31,7 @@ class SectorProfile:
     status: SectorScaleStatus
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ScaledStationFeature:
     """Standardized mooring candidate feature vector aligned with rule clipping bounds."""
 

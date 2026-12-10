@@ -29,7 +29,7 @@ def dequantize_fixed(scaled_int: int) -> float:
     return float(Decimal(scaled_int) / _SCALE_DEC)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SlotContribution:
     """Exact integer contribution of one active candidate for reversible retraction."""
 
@@ -42,7 +42,7 @@ class SlotContribution:
     composite_sq_q2: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SlotShardAggregate:
     """Order-invariant exact scaled-integer aggregate for a shard or full stream."""
 

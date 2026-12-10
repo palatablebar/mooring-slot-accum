@@ -22,6 +22,7 @@
 
 - 若 `event_ts > watermark_ts`，该候选记录被拦截并记入 `future_blocked_count`，严禁参与当前窗口的特征统计、归约与梯度更新。
 - 若 `zone_status != "OPEN"` 或任意核心数值为缺失哨兵值（如 `NaN`/`Inf` 或负航渡时长），记录被标记为 `mask_active = False` 并附带 `mask_reason`，下游所有模块保证其零权重、零计数、零梯度贡献。
+- 若 `swell_height_m` 非有限或超过生效规则的 `max_swell_m`，记录在**归约之前**由 `swell_window_fence.admit()` 强制置为 `mask_active = False`，从而退出海域统计、定点数汇总、梯度样本与排期权重（`normalized_weight = 0.0`、`rank = 0`），并在 `quarantined_ids` 与审计账本中留痕。
 - 所有通过接入校验的记录按 `(station_id, vessel_id, slot_id, event_ts, seq_no)` 规范键确定性排序。
 
 ### 1.3 Five-Mode Numerical Equivalence Contract
@@ -41,6 +42,7 @@
 - 相同 `batch_key` 重复提交必须触发幂等命中（`idempotent_replay=True`），不得重复累加状态或重复更新精排权重。
 - 迟到站位撤回（`retract_ids`）必须从已提交定点数状态中精确扣减对应整数贡献并记录撤回账本，重复撤回同一提交键保持幂等无副作用。
 - 规则版本切换与回滚必须校验 `expected_version`；若并发修改导致版本不匹配，抛出冲突错误（HTTP `409 Conflict`）。成功回滚后，下游梯度暂存缓冲与分片归约状态同步重置到目标版本检查点。
+- 每次提交同时把本批新增的定点数贡献逐行持久化到 `slot_contributions`（按规则版本与 `commit_id` 唯一，超出配置容量按最旧淘汰），使进程重启后：相同 `batch_key` 重放不重复计数；`retract_ids` 仍可精确扣减此前提交的贡献；零方差海域与空海域桶从检查点恢复的 `sector_profiles` 重缩放一致。
 
 ## 2. CLI & HTTP Interfaces
 

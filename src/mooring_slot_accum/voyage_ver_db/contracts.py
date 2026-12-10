@@ -68,6 +68,7 @@ class StationCommitRecord:
     status: str
     checkpoint_digest: str
     created_at_ms: int
+    retracted_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

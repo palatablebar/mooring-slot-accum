@@ -16,6 +16,8 @@ class ModeSnapshot:
     variance_composite: float
     weights_tuple: tuple[float, float, float, float]
     fence_weight_sum: float
+    quarantined_count: int = 0
+    fence_digest: str = ""
 
 
 @dataclass(frozen=True)
@@ -28,6 +30,8 @@ class ParityCheckReport:
     padding_invariant: bool
     digests_identical: bool
     mode_snapshots: tuple[ModeSnapshot, ...]
+    quarantine_consistent: bool = True
+    fence_digests_identical: bool = True
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -36,7 +40,10 @@ class ParityCheckReport:
             "max_delta": self.max_delta,
             "padding_invariant": self.padding_invariant,
             "digests_identical": self.digests_identical,
+            "quarantine_consistent": self.quarantine_consistent,
+            "fence_digests_identical": self.fence_digests_identical,
             "mode_digests": {s.mode_name: s.aggregate_digest for s in self.mode_snapshots},
+            "mode_quarantined": {s.mode_name: s.quarantined_count for s in self.mode_snapshots},
         }
 
 

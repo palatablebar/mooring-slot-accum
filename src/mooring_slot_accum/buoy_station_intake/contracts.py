@@ -38,7 +38,7 @@ class IntakePolicy:
             raise IntakeValidationError("pack_alignment_width must be non-negative")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class StationSlotCandidate:
     """Raw candidate pairing a deep-sea mooring station with a research vessel slot."""
 
@@ -60,7 +60,7 @@ class StationSlotCandidate:
         return f"{self.station_id}|{self.vessel_id}|{self.slot_id}|{self.event_ts}|{self.seq_no}"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class NormalizedCandidate:
     """Canonicalized and mask-annotated station slot ready for downstream scaling."""
 

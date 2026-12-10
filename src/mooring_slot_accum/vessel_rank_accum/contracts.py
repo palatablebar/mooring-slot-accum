@@ -40,7 +40,7 @@ class GradientShardBuffer:
     grad_bias_q: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RankScoreCard:
     """Per-candidate raw ranking logit and bounded probability estimate."""
 

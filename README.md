@@ -50,10 +50,17 @@ PYTHONPATH=src python3 -m mooring_slot_accum.cli serve --host 127.0.0.1 --port 8
 
 - `GET /healthz`：健康检查与当前激活航次规则版本摘要。
 - `GET /routes`：列出所有已注册路由及请求方法。
-- `POST /api/v1/mooring/allocations`：提交潜标站位与船期候选批（支持 `batch_key` 幂等重放与 `retract_ids` 迟到站位撤回）。
+- `POST /api/v1/mooring/allocations`：提交潜标站位与船期候选批（支持 `batch_key` 幂等重放与 `retract_ids` 迟到站位撤回）。响应中的 `allocations` 附带 `rank`（按当前海况调整后的排位）、`adjusted_logit`、`drift_penalty`；`verdicts` 逐站给出可复核的 `HOLD`/`TRIAL`/`PROCEED` 裁决及 `evidence_digest`。
 - `GET /api/v1/mooring/state`：查询当前规则版本、精排权重向量、定点数归约快照、因果水位与校验摘要。
 - `GET /api/v1/mooring/audit`：查询最近提交账本、涌浪围栏隔离记录与撤回审计记录。
 - `POST /api/v1/mooring/rollback`：带 `expected_version` 乐观锁的航次规则版本切换/回滚，并隔离陈旧梯度累积状态。
+
+### 涌浪超限与海况裁决约定
+
+- 涌浪超限（`swell_height_m > max_swell_m`）与非有限海况在**归约之前**由 `swell_window_fence.admit()` 传给下游掩码，因此既不进入海域统计、定点数汇总与梯度样本，也不进入排期权重，其权重为 `0.0`、`rank=0`。
+- 海况告警（`drift_score > drift_alert_threshold`）对**已获准**站位的排序施加随波高增长、且在警戒带内为零的漂移惩罚，使排位反映当前海况；该惩罚是候选自身波高的纯函数，因此整批/拆批/乱序分片得到一致排位。
+- 裁决 `HOLD`（超限或近限但船期压力不足）、`TRIAL`（近限且已投入足量船日，附带中止风险与预计额外船日）、`PROCEED`（余量充足）；`evidence_digest` 稳定复现同一输入的裁决。
+- 每次提交把新增定点数贡献逐行写入 `slot_contributions`，重启后据此精确重放：不得重复计数，`retract_ids` 跨重启仍精确可逆。
 
 ## Phase-2 Evolution Hooks
 

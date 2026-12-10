@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import hashlib
 import json
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Sequence
 
 from mooring_slot_accum.bathymetry_scaler.contracts import ScaledStationFeature
 from mooring_slot_accum.cruise_slot_sum.contracts import (
@@ -87,10 +87,15 @@ class CruiseSlotAccumulator:
         self._sum_composite_q = 0
         self._sum_composite_sq_q2 = 0
         self._ledger: OrderedDict[str, SlotContribution] = OrderedDict()
+        self._last_added: list[SlotContribution] = []
 
     @property
     def rule_version(self) -> int:
         return self._rule.version
+
+    @property
+    def max_retract_ledger(self) -> int:
+        return self._max_retract_ledger
 
     def reset_for_rule(
         self,
@@ -114,8 +119,9 @@ class CruiseSlotAccumulator:
             self._sum_priority_q = int(data["sum_priority_q"])
             self._sum_composite_q = int(data["sum_composite_q"])
             self._sum_composite_sq_q2 = int(data["sum_composite_sq_q2"])
+            if data.get("ledger"):
+                self._restore_ledger(data["ledger"])
             return
-
         self._active_count = 0
         self._masked_ignored_count = 0
         self._sum_depth_q = 0
@@ -125,8 +131,28 @@ class CruiseSlotAccumulator:
         self._sum_composite_q = 0
         self._sum_composite_sq_q2 = 0
 
+    def _restore_ledger(self, entries: Sequence[dict[str, Any]]) -> None:
+        """Rebuild the reversible retraction ledger from a persisted checkpoint."""
+        for entry in entries:
+            contribution = SlotContribution(
+                commit_id=str(entry["commit_id"]),
+                depth_q=int(entry["depth_q"]),
+                drag_q=int(entry["drag_q"]),
+                transit_q=int(entry["transit_q"]),
+                priority_q=int(entry["priority_q"]),
+                composite_q=int(entry["composite_q"]),
+                composite_sq_q2=int(entry["composite_sq_q2"]),
+            )
+            self._ledger[contribution.commit_id] = contribution
+
+    def restore_ledger(self, entries: Iterable[dict[str, Any]]) -> None:
+        """Idempotently replace the live ledger, e.g. after replaying a persisted checkpoint."""
+        self._ledger.clear()
+        self._restore_ledger(list(entries))
+
     def accumulate(self, features: Iterable[ScaledStationFeature]) -> SlotShardAggregate:
         """Accumulate scaled features in exact integer domain with zero mask contribution."""
+        self._last_added = []
         for feat in features:
             if feat.rule_version != self._rule.version:
                 raise ShardVersionMismatchError(
@@ -146,6 +172,7 @@ class CruiseSlotAccumulator:
             self._sum_composite_q += contrib.composite_q
             self._sum_composite_sq_q2 += contrib.composite_sq_q2
             self._ledger[feat.commit_id] = contrib
+            self._last_added.append(contrib)
             if len(self._ledger) > self._max_retract_ledger:
                 self._ledger.popitem(last=False)
         return self.snapshot()
@@ -166,6 +193,19 @@ class CruiseSlotAccumulator:
             self._sum_composite_sq_q2 -= contrib.composite_sq_q2
             retracted.append(cid)
         return tuple(retracted)
+
+    def iter_last_added_rows(self) -> Iterable[dict[str, Any]]:
+        """Stream the most recent batch's contributions as plain int rows for persistence."""
+        for c in self._last_added:
+            yield {
+                "commit_id": c.commit_id,
+                "depth_q": c.depth_q,
+                "drag_q": c.drag_q,
+                "transit_q": c.transit_q,
+                "priority_q": c.priority_q,
+                "composite_q": c.composite_q,
+                "composite_sq_q2": c.composite_sq_q2,
+            }
 
     def snapshot(self) -> SlotShardAggregate:
         return SlotShardAggregate(
@@ -198,6 +238,13 @@ class CruiseSlotAccumulator:
             },
             sort_keys=True,
         )
+
+    def to_replay_envelope_json(self, extra: dict[str, Any] | None = None) -> str:
+        """Checkpoint plus replay metadata; the live ledger itself is stored row-wise in SQLite."""
+        payload = json.loads(self.to_checkpoint_json())
+        if extra:
+            payload.update(extra)
+        return json.dumps(payload, sort_keys=True)
 
 
 def reduce_features_sharded(

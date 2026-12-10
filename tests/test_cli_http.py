@@ -90,9 +90,11 @@ class TestCliAndHttpApi(unittest.TestCase):
             code1, res1 = app.dispatch("POST", "/api/v1/mooring/allocations", body)
             self.assertEqual(code1, 200)
             self.assertFalse(res1["idempotent_replay"])
-            self.assertEqual(res1["active_count"], 2)
+            # STA-H02 (6.2 m swell) is quarantined and must leave the summary entirely.
+            self.assertEqual(res1["active_count"], 1)
             self.assertEqual(res1["masked_count"], 1)
             self.assertEqual(res1["quarantined_count"], 1)
+            self.assertEqual(res1["swell_quarantined_count"], 1)
 
             code2, res2 = app.dispatch("POST", "/api/v1/mooring/allocations", body)
             self.assertEqual(code2, 200)
@@ -100,7 +102,7 @@ class TestCliAndHttpApi(unittest.TestCase):
 
             s_code, state = app.dispatch("GET", "/api/v1/mooring/state")
             self.assertEqual(s_code, 200)
-            self.assertEqual(state["aggregate"]["active_count"], 2)
+            self.assertEqual(state["aggregate"]["active_count"], 1)
 
             a_code, audit = app.dispatch("GET", "/api/v1/mooring/audit?limit=5")
             self.assertEqual(a_code, 200)

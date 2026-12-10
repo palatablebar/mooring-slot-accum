@@ -24,6 +24,8 @@ _SCHEMA_SQL: tuple[str, ...] = (
     "CREATE TABLE IF NOT EXISTS voyage_rules (version INTEGER PRIMARY KEY, rule_name TEXT NOT NULL, depth_clip_sigma REAL NOT NULL, max_grad_norm REAL NOT NULL, base_learning_rate REAL NOT NULL, lr_decay REAL NOT NULL, max_swell_m REAL NOT NULL, drift_alert_threshold REAL NOT NULL, score_temperature REAL NOT NULL, is_active INTEGER NOT NULL DEFAULT 0, shadow_parent_version INTEGER)",
     "CREATE TABLE IF NOT EXISTS station_commits (batch_key TEXT PRIMARY KEY, rule_version INTEGER NOT NULL, watermark_ts INTEGER NOT NULL, active_count INTEGER NOT NULL, masked_count INTEGER NOT NULL, quarantined_count INTEGER NOT NULL, retracted_count INTEGER NOT NULL, status TEXT NOT NULL, checkpoint_digest TEXT NOT NULL, retracted_ids_json TEXT NOT NULL DEFAULT '[]', created_at_ms INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS slot_checkpoints (rule_version INTEGER PRIMARY KEY, step_count INTEGER NOT NULL, watermark_ts INTEGER NOT NULL, active_count INTEGER NOT NULL, weights_json TEXT NOT NULL, aggregate_json TEXT NOT NULL, checkpoint_digest TEXT NOT NULL, updated_at_ms INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS slot_contributions (rule_version INTEGER NOT NULL, commit_id TEXT NOT NULL, seq INTEGER NOT NULL, depth_q INTEGER NOT NULL, drag_q INTEGER NOT NULL, transit_q INTEGER NOT NULL, priority_q INTEGER NOT NULL, composite_q INTEGER NOT NULL, composite_sq_q2 INTEGER NOT NULL, PRIMARY KEY (rule_version, commit_id))",
+    "CREATE TABLE IF NOT EXISTS slot_contribution_counter (rule_version INTEGER PRIMARY KEY, next_seq INTEGER NOT NULL, live_count INTEGER NOT NULL)",
 )
 
 
@@ -144,8 +146,15 @@ class VoyageVersionStore:
         self, batch_key: str, expected_version: int, watermark_ts: int,
         active_count: int, masked_count: int, quarantined_count: int,
         retracted_ids: tuple[str, ...], checkpoint: SlotCheckpoint,
+        added_contributions: tuple[dict[str, object], ...] = (),
+        max_live_contributions: int = 4096,
     ) -> CommitOutcome:
-        """Atomically persist batch commit + checkpoint with idempotency and optimistic lock."""
+        """Atomically persist batch commit + checkpoint with idempotency and optimistic lock.
+
+        ``added_contributions`` are written incrementally so restart replay can retract any
+        still-live station exactly once; the table is pruned to ``max_live_contributions``
+        rows (oldest first) to keep memory and storage bounded on long-running streams.
+        """
         if not batch_key.strip():
             raise VoyageStoreError("batch_key must be non-empty")
         now_ms = int(time.time() * 1000)
@@ -173,7 +182,76 @@ class VoyageVersionStore:
                  checkpoint.active_count, checkpoint.weights_json, checkpoint.aggregate_json,
                  checkpoint.checkpoint_digest, now_ms),
             )
+            self._apply_contribution_delta(
+                conn, checkpoint.rule_version, added_contributions, retracted_ids,
+                max_live_contributions,
+            )
             return CommitOutcome(batch_key, current, False, checkpoint.checkpoint_digest, retracted_ids)
+
+    @staticmethod
+    def _apply_contribution_delta(
+        conn: sqlite3.Connection,
+        rule_version: int,
+        added: tuple[dict[str, object], ...],
+        retracted_ids: tuple[str, ...],
+        max_live: int,
+    ) -> None:
+        if not added and not retracted_ids:
+            return
+        row = conn.execute(
+            "SELECT next_seq, live_count FROM slot_contribution_counter WHERE rule_version = ?",
+            (rule_version,),
+        ).fetchone()
+        next_seq = int(row["next_seq"]) if row else 0
+        for cid in retracted_ids:
+            conn.execute(
+                "DELETE FROM slot_contributions WHERE rule_version = ? AND commit_id = ?",
+                (rule_version, cid),
+            )
+        for item in added:
+            conn.execute(
+                "INSERT OR REPLACE INTO slot_contributions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (rule_version, str(item["commit_id"]), next_seq,
+                 int(item["depth_q"]), int(item["drag_q"]), int(item["transit_q"]),
+                 int(item["priority_q"]), int(item["composite_q"]), int(item["composite_sq_q2"])),
+            )
+            next_seq += 1
+        cap = max(16, max_live)
+        conn.execute(
+            "DELETE FROM slot_contributions WHERE rule_version = ? AND seq <= ?",
+            (rule_version, next_seq - cap - 1),
+        )
+        live = conn.execute(
+            "SELECT COUNT(*) AS n FROM slot_contributions WHERE rule_version = ?",
+            (rule_version,),
+        ).fetchone()["n"]
+        conn.execute(
+            "INSERT INTO slot_contribution_counter VALUES (?, ?, ?) "
+            "ON CONFLICT(rule_version) DO UPDATE SET next_seq=excluded.next_seq, "
+            "live_count=excluded.live_count",
+            (rule_version, next_seq, int(live)),
+        )
+
+    def load_contributions(self, rule_version: int) -> tuple[dict[str, object], ...]:
+        """Return the live contribution ledger for a rule version, ordered oldest-first."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT commit_id, depth_q, drag_q, transit_q, priority_q, composite_q, "
+                "composite_sq_q2 FROM slot_contributions WHERE rule_version = ? ORDER BY seq ASC",
+                (rule_version,),
+            ).fetchall()
+        return tuple(
+            {
+                "commit_id": str(r["commit_id"]),
+                "depth_q": int(r["depth_q"]),
+                "drag_q": int(r["drag_q"]),
+                "transit_q": int(r["transit_q"]),
+                "priority_q": int(r["priority_q"]),
+                "composite_q": int(r["composite_q"]),
+                "composite_sq_q2": int(r["composite_sq_q2"]),
+            }
+            for r in rows
+        )
 
     def has_batch_key(self, batch_key: str) -> bool:
         with self._lock:
@@ -215,7 +293,7 @@ class VoyageVersionStore:
                     str(r["batch_key"]), int(r["rule_version"]), int(r["watermark_ts"]),
                     int(r["active_count"]), int(r["masked_count"]), int(r["quarantined_count"]),
                     int(r["retracted_count"]), str(r["status"]), str(r["checkpoint_digest"]),
-                    int(r["created_at_ms"]),
+                    int(r["created_at_ms"]), tuple(json.loads(r["retracted_ids_json"] or "[]")),
                 )
                 for r in rows
             )

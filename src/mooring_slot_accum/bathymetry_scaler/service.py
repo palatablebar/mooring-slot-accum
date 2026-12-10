@@ -133,6 +133,30 @@ class BathymetryScalerService:
         self._profiles = profiles
         return dict(profiles)
 
+    def load_sector_profiles(self, profiles: Mapping[str, Mapping[str, object]]) -> None:
+        """Restore persisted sector profiles so a restarted pipeline rescales identically."""
+        restored: dict[str, SectorProfile] = {}
+        for sector_id, raw in profiles.items():
+            status_raw = raw.get("status", SectorScaleStatus.NORMAL.value)
+            try:
+                status = SectorScaleStatus(str(status_raw))
+            except ValueError:
+                status = SectorScaleStatus.NORMAL
+            restored[str(sector_id)] = SectorProfile(
+                sector_id=str(raw.get("sector_id", sector_id)),
+                active_count=int(raw.get("active_count", 0)),
+                depth_anchor=float(raw.get("depth_anchor", 0.0)),
+                depth_mean=float(raw.get("depth_mean", 0.0)),
+                depth_std=float(raw.get("depth_std", 0.0)),
+                drag_anchor=float(raw.get("drag_anchor", 0.0)),
+                drag_mean=float(raw.get("drag_mean", 0.0)),
+                drag_std=float(raw.get("drag_std", 0.0)),
+                transit_mean=float(raw.get("transit_mean", 0.0)),
+                transit_std=float(raw.get("transit_std", 0.0)),
+                status=status,
+            )
+        self._profiles = restored
+
     def transform_candidates(
         self,
         candidates: Iterable[NormalizedCandidate],

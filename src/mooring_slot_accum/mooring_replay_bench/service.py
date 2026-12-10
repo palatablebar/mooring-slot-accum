@@ -23,7 +23,11 @@ from mooring_slot_accum.mooring_replay_bench.contracts import (
     ModeSnapshot,
     ParityCheckReport,
 )
-from mooring_slot_accum.swell_window_fence import SwellWindowFenceService
+from mooring_slot_accum.swell_window_fence import (
+    FenceSlotStatus,
+    SwellAdmission,
+    SwellWindowFenceService,
+)
 from mooring_slot_accum.vessel_rank_accum import VesselRankAccumulator, merge_gradient_buffers
 from mooring_slot_accum.voyage_ver_db import (
     OptimisticLockError,
@@ -70,29 +74,63 @@ def generate_synthetic_candidates(
     return tuple(items)
 
 
-def _snapshot(mode: str, agg, ranker: VesselRankAccumulator, scaled_all, rule: VoyageRuleVersion) -> ModeSnapshot:
+def _snapshot(
+    mode: str, agg, ranker: VesselRankAccumulator, scaled_all, rule: VoyageRuleVersion,
+    admission: SwellAdmission | None = None,
+) -> ModeSnapshot:
     step = ranker.apply_accumulated_step()
     cards = ranker.score_candidates(scaled_all, aggregate_hint=agg)
-    fence = SwellWindowFenceService(rule).evaluate_score_cards(cards, scaled_all)
+    fence = SwellWindowFenceService(rule).evaluate_score_cards(
+        cards, scaled_all, admission=admission
+    )
     w = step.weights
+    fence_digest = hashlib.sha256(
+        "|".join(
+            f"{item.commit_id}:{item.normalized_weight:.12f}:{item.rank}:{item.status.value}"
+            for item in fence.weights
+            if item.status is not FenceSlotStatus.MASKED_EXCLUDED
+        ).encode("utf-8")
+    ).hexdigest()[:16]
     return ModeSnapshot(
         mode, agg.digest, agg.active_count, agg.mean_composite, agg.variance_composite,
         (w.depth_w, w.drag_w, w.transit_w, w.bias_w), fence.weight_sum,
+        fence.quarantined_count, fence_digest,
     )
 
 
+def _admit(fence: SwellWindowFenceService, normalized) -> SwellAdmission:
+    """Admission is a pure per-candidate function of swell, so it commutes with batching."""
+    return fence.admit(normalized)
+
+
 def _run_chunked(mode: str, chunks, intake, scaler, rule, profs) -> ModeSnapshot:
+    fence = SwellWindowFenceService(rule)
     acc, ranker, all_scaled = CruiseSlotAccumulator(rule, mode), VesselRankAccumulator(rule), []
+    merged_status: dict[str, FenceSlotStatus] = {}
+    merged_reason: dict[str, str] = {}
+    merged_quar: list[str] = []
     for chunk in chunks:
-        feats = scaler.transform_candidates(intake.ingest(chunk).candidates, profiles_override=profs).features
+        normalized = intake.ingest(chunk).candidates
+        current = _admit(fence, normalized)
+        merged_status.update(current.status_by_id)
+        merged_reason.update(current.reason_by_id)
+        merged_quar.extend(current.quarantined_ids)
+        feats = scaler.transform_candidates(current.candidates, profiles_override=profs).features
         acc.accumulate(feats)
         ranker.accumulate_microbatch(feats)
         all_scaled.extend(feats)
-    return _snapshot(mode, acc.snapshot(), ranker, all_scaled, rule)
+    combined = SwellAdmission(
+        candidates=tuple(all_scaled), admitted_count=0, quarantined_ids=tuple(sorted(merged_quar)),
+        status_by_id=merged_status, reason_by_id=merged_reason,
+    )
+    return _snapshot(mode, acc.snapshot(), ranker, all_scaled, rule, combined)
 
 
 def _run_sharded(candidates, intake, scaler, rule, profs, num_shards: int) -> ModeSnapshot:
-    feats = scaler.transform_candidates(intake.ingest(candidates).candidates, profiles_override=profs).features
+    fence = SwellWindowFenceService(rule)
+    normalized = intake.ingest(candidates).candidates
+    combined = _admit(fence, normalized)
+    feats = scaler.transform_candidates(combined.candidates, profiles_override=profs).features
     buckets: list[list] = [[] for _ in range(max(1, num_shards))]
     for f in feats:
         buckets[int(hashlib.sha256(f.commit_id.encode("utf-8")).hexdigest()[:8], 16) % len(buckets)].append(f)
@@ -100,7 +138,7 @@ def _run_sharded(candidates, intake, scaler, rule, profs, num_shards: int) -> Mo
     grads = [VesselRankAccumulator(rule).accumulate_microbatch(b) for b in buckets]
     ranker = VesselRankAccumulator(rule)
     ranker.import_buffer(merge_gradient_buffers(grads))
-    return _snapshot("sharded", merge_shard_aggregates(aggs, "sharded"), ranker, feats, rule)
+    return _snapshot("sharded", merge_shard_aggregates(aggs, "sharded"), ranker, feats, rule, combined)
 
 
 class MooringReplayBenchService:
@@ -114,7 +152,8 @@ class MooringReplayBenchService:
         """Compare single, micro, full, shuffled, sharded, and padded execution modes."""
         intake = BuoyStationIntakeService(IntakePolicy(watermark_ts=watermark_ts))
         scaler = BathymetryScalerService(active_rule=rule)
-        profs = scaler.fit_sector_profiles(intake.ingest(candidates).candidates)
+        base_admission = SwellWindowFenceService(rule).admit(intake.ingest(candidates).candidates)
+        profs = scaler.fit_sector_profiles(base_admission.candidates)
         step_sz = max(1, micro_batch_size)
         shuffled = list(candidates)
         random.Random(seed).shuffle(shuffled)
@@ -146,7 +185,19 @@ class MooringReplayBenchService:
         )
         digests_ok = len({s.aggregate_digest for s in snaps}) == 1
         pad_ok = snaps[-1].aggregate_digest == full.aggregate_digest
-        return ParityCheckReport(digests_ok and pad_ok and max_delta <= tolerance, tolerance, max_delta, pad_ok, digests_ok, snaps)
+        quarantine_consistent = len({s.quarantined_count for s in snaps}) == 1
+        fence_digests_ok = len({s.fence_digest for s in snaps}) == 1
+        passed = (
+            digests_ok
+            and pad_ok
+            and quarantine_consistent
+            and fence_digests_ok
+            and max_delta <= tolerance
+        )
+        return ParityCheckReport(
+            passed, tolerance, max_delta, pad_ok, digests_ok, snaps,
+            quarantine_consistent, fence_digests_ok,
+        )
 
     def run_fault_replay_suite(self, seed: int = 42) -> FaultReplayReport:
         """Verify parity, optimistic lock conflict, late retraction, and rollback isolation."""
